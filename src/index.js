@@ -22,10 +22,6 @@ function randomBase64url(bytes = 32) {
   return crypto.randomBytes(bytes).toString('base64url');
 }
 
-function sha256Base64url(str) {
-  return crypto.createHash('sha256').update(str).digest('base64url');
-}
-
 function requireAuth() {
   const stored = creds.load();
   if (!stored?.access_token) {
@@ -59,16 +55,18 @@ function handleError(err) {
 async function login() {
   const spinner = ora('Starting GitHub OAuth flow...').start();
 
-  const codeVerifier  = randomBase64url(32);
-  const codeChallenge = sha256Base64url(codeVerifier);
-  const state         = randomBase64url(16);
+  // Generate PKCE values on the CLI
+  const codeVerifier = randomBase64url(32);
+  const state        = randomBase64url(16);
 
   // Start local server to capture the OAuth callback
   const server = http.createServer();
   await new Promise(resolve => server.listen(9876, resolve));
 
+  // Send code_verifier to backend so it can derive the challenge
+  // and store both for use during the GitHub callback
   const authUrl =
-    `${BASE_URL}/auth/github?state=${state}&code_challenge=${codeChallenge}&source=cli`;
+    `${BASE_URL}/auth/github?state=${state}&code_verifier=${codeVerifier}&source=cli`;
 
   spinner.text = 'Opening browser for GitHub login...';
   await open(authUrl);
@@ -106,8 +104,11 @@ async function login() {
   spinner.text = 'Exchanging code for tokens...';
 
   try {
+    // The backend callback handler has the code_verifier stored from step 1
+    // We just need to redirect GitHub's callback to our backend
+    // The backend handles the exchange itself using the stored verifier
     const { data } = await axios.get(`${BASE_URL}/auth/github/callback`, {
-      params: { code, state, code_verifier: codeVerifier },
+      params: { code, state },
     });
 
     creds.save({
@@ -117,7 +118,7 @@ async function login() {
     });
 
     spinner.succeed(
-      chalk.green(`Logged in as `) +
+      chalk.green('Logged in as ') +
       chalk.bold(`@${data.user.username}`) +
       chalk.dim(` (${data.user.role})`)
     );
@@ -135,7 +136,7 @@ async function logout() {
   try {
     await api.post('/auth/logout');
   } catch {
-    // If server call fails, still clear locally
+    // still clear locally
   } finally {
     creds.clear();
     spinner.succeed('Logged out successfully.');
@@ -174,11 +175,11 @@ async function profilesList(opts) {
       sort_by: opts.sortBy || 'created_at',
       order:   opts.order  || 'desc',
     };
-    if (opts.gender)   params.gender    = opts.gender;
-    if (opts.country)  params.country_id = opts.country;
-    if (opts.ageGroup) params.age_group  = opts.ageGroup;
-    if (opts.minAge)   params.min_age    = opts.minAge;
-    if (opts.maxAge)   params.max_age    = opts.maxAge;
+    if (opts.gender)   params.gender     = opts.gender;
+    if (opts.country)  params.country_id  = opts.country;
+    if (opts.ageGroup) params.age_group   = opts.ageGroup;
+    if (opts.minAge)   params.min_age     = opts.minAge;
+    if (opts.maxAge)   params.max_age     = opts.maxAge;
 
     const { data } = await api.get('/api/profiles', { params });
     spinner.stop();
@@ -210,34 +211,26 @@ async function profilesList(opts) {
 
 async function profilesGet(id) {
   requireAuth();
-  if (!id) { console.error(chalk.red('✖  Profile ID is required.')); process.exit(1); }
-
   const spinner = ora(`Fetching profile ${id}...`).start();
   try {
-    // Use the list endpoint filtered by searching — backend doesn't have GET /profiles/:id
-    // so we query and find the match
-    const { data } = await api.get('/api/profiles', {
-      params: { limit: 50 },
-    });
-
-    const profile = data.data.find(p => p.id === id);
+    const { data } = await api.get('/api/profiles', { params: { limit: 50 } });
+    const profile  = data.data.find(p => p.id === id);
     if (!profile) {
       spinner.fail(`No profile found with id: ${id}`);
       process.exit(1);
     }
-
     spinner.stop();
     printTable(['Field', 'Value'], [
-      ['ID',                  profile.id],
-      ['Name',                profile.name],
-      ['Gender',              profile.gender],
-      ['Gender Confidence',   `${(profile.gender_probability * 100).toFixed(1)}%`],
-      ['Age',                 profile.age],
-      ['Age Group',           profile.age_group],
-      ['Country',             profile.country_name],
-      ['Country Code',        profile.country_id],
-      ['Country Confidence',  `${(profile.country_probability * 100).toFixed(1)}%`],
-      ['Created At',          new Date(profile.created_at).toLocaleString()],
+      ['ID',                 profile.id],
+      ['Name',               profile.name],
+      ['Gender',             profile.gender],
+      ['Gender Confidence',  `${(profile.gender_probability * 100).toFixed(1)}%`],
+      ['Age',                profile.age],
+      ['Age Group',          profile.age_group],
+      ['Country',            profile.country_name],
+      ['Country Code',       profile.country_id],
+      ['Country Confidence', `${(profile.country_probability * 100).toFixed(1)}%`],
+      ['Created At',         new Date(profile.created_at).toLocaleString()],
     ]);
   } catch (err) { spinner.fail(); handleError(err); }
 }
@@ -252,9 +245,7 @@ async function profilesSearch(query, opts) {
       params: { q: query, page: opts.page || 1, limit: opts.limit || 10 },
     });
     spinner.stop();
-
     console.log(chalk.dim(`\n  ${data.total} result(s) for "${query}"\n`));
-
     printTable(
       ['Name', 'Gender', 'Age', 'Age Group', 'Country'],
       data.data.map(p => [
@@ -299,8 +290,6 @@ async function profilesExport(opts) {
     if (opts.gender)   params.gender     = opts.gender;
     if (opts.country)  params.country_id  = opts.country;
     if (opts.ageGroup) params.age_group   = opts.ageGroup;
-    if (opts.minAge)   params.min_age     = opts.minAge;
-    if (opts.maxAge)   params.max_age     = opts.maxAge;
 
     const response = await api.get('/api/profiles/export', {
       params,
@@ -313,7 +302,7 @@ async function profilesExport(opts) {
     const dest        = path.join(process.cwd(), filename);
 
     fs.writeFileSync(dest, response.data, 'utf8');
-    spinner.succeed(chalk.green(`Exported ${response.data.split('\n').length - 1} profiles to:`));
+    spinner.succeed(chalk.green(`Exported to:`));
     console.log(chalk.bold(`  ${dest}\n`));
   } catch (err) { spinner.fail(); handleError(err); }
 }
@@ -322,20 +311,12 @@ async function profilesExport(opts) {
 
 program
   .name('insighta')
-  .description('Insighta Labs+ CLI — Demographic Intelligence Platform')
+  .description('Insighta Labs+ CLI')
   .version('1.0.0');
 
-program.command('login')
-  .description('Authenticate via GitHub OAuth')
-  .action(login);
-
-program.command('logout')
-  .description('Revoke tokens and sign out')
-  .action(logout);
-
-program.command('whoami')
-  .description('Show your account details')
-  .action(whoami);
+program.command('login').description('Authenticate via GitHub OAuth').action(login);
+program.command('logout').description('Revoke tokens and sign out').action(logout);
+program.command('whoami').description('Show your account details').action(whoami);
 
 const profiles = program.command('profiles').description('Manage profiles');
 
@@ -345,8 +326,8 @@ profiles
   .option('--gender <gender>',    'Filter: male or female')
   .option('--country <code>',     'Filter: ISO country code (e.g. NG)')
   .option('--age-group <group>',  'Filter: child, teenager, adult, senior')
-  .option('--min-age <n>',        'Filter: minimum age')
-  .option('--max-age <n>',        'Filter: maximum age')
+  .option('--min-age <n>',        'Minimum age')
+  .option('--max-age <n>',        'Maximum age')
   .option('--sort-by <field>',    'Sort: age | created_at | gender_probability')
   .option('--order <dir>',        'Order: asc | desc')
   .option('--page <n>',           'Page number (default: 1)')
@@ -360,25 +341,23 @@ profiles
 
 profiles
   .command('search <query>')
-  .description('Natural language search (e.g. "young males from nigeria")')
-  .option('--page <n>',  'Page number (default: 1)')
-  .option('--limit <n>', 'Results per page (default: 10)')
+  .description('Natural language search')
+  .option('--page <n>',  'Page number')
+  .option('--limit <n>', 'Results per page')
   .action(profilesSearch);
 
 profiles
   .command('create')
-  .description('Create a new profile by name (admin only)')
+  .description('Create a new profile (admin only)')
   .requiredOption('--name <name>', 'Full name to enrich and store')
   .action(profilesCreate);
 
 profiles
   .command('export')
-  .description('Export profiles as a CSV file')
+  .description('Export profiles as CSV')
   .option('--gender <gender>',   'Filter: male or female')
   .option('--country <code>',    'Filter: ISO country code')
-  .option('--age-group <group>', 'Filter: child, teenager, adult, senior')
-  .option('--min-age <n>',       'Filter: minimum age')
-  .option('--max-age <n>',       'Filter: maximum age')
+  .option('--age-group <group>', 'Filter: age group')
   .action(profilesExport);
 
 program.parse(process.argv);
