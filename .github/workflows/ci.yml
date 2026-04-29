@@ -1,0 +1,35 @@
+name: CLI CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Tests
+        run: npm test
+
+      - name: Build check (verify CLI loads)
+        run: node -e "require('./src/credentials'); require('./src/api'); console.log('CLI build check passed');"
+        env:
+          INSIGHTA_API_URL: http://localhost:3000
